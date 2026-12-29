@@ -12,9 +12,10 @@
  *   1. `zetInWachtrij()` schrijft de mail weg. Lukt dat, dan is de mail
  *      veilig, ook als de rest van de request omvalt.
  *   2. Direct daarna proberen we hem te versturen (snelle route), zodat een
- *      klant niet op een cron hoeft te wachten.
+ *      klant niet op een cron hoeft te wachten. De mail staat dan al geclaimd,
+ *      want een cron die op dat moment loopt, pakt alles wat vrij staat.
  *   3. Mislukt dat, dan blijft hij staan met oplopende backoff. De
- *      dagelijkse cron (/api/notify/run) leegt de wachtrij alsnog, en in
+ *      kwartiercron (/api/notify/run) leegt de wachtrij alsnog, en in
  *      het beheerportaal zit een knop om er niet op te hoeven wachten.
  *
  * Een outbox zonder backoff is een stille datavernietiger; die les komt uit
@@ -24,11 +25,14 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { getSupabaseAdmin } from './supabase';
-import { verstuurDirect, isMailConfigured, afzenderVoor } from './mail';
+import { verstuurDirect, isMailConfigured, afzenderVoor, type VerzendUitslag } from './mail';
 
 /** Minuten tot de volgende poging, per poging. Daarna opgeven. */
 const BACKOFF_MINUTEN = [1, 5, 15, 60, 180, 720];
 const MAX_POGINGEN = BACKOFF_MINUTEN.length;
+
+/** Zo oud mag een claim worden voordat `claim_outbox_batch` hem teruggeeft. */
+export const CLAIM_MINUTEN = 10;
 
 /**
  * Ruim binnen de serverless-limiet. Die is 30 seconden op Vercel Hobby, dus
@@ -75,6 +79,24 @@ export async function zetInWachtrij(mail: WachtrijMail): Promise<{ vastgelegd: b
     return { vastgelegd: false, verzonden: false };
   }
 
+  /**
+   * AL GECLAIMD NEERZETTEN, WANT WE VERSTUREN HEM HIERONDER ZELF.
+   *
+   * GEMETEN 28 DECEMBER 2026, met deze functie, een lokale database en een
+   * nagemaakte verzender die wacht. De mail begon op `wacht` met een poging die
+   * meteen aan de beurt was. Liep intussen de kwartiercron, of drukte iemand op
+   * "Nu verwerken", dan was hij vrij te pakken en gingen er twee mails uit één
+   * rij.
+   *
+   * Valt de functie hierna om, dan geeft `claim_outbox_batch` de claim terug bij
+   * de eerste run na tien minuten. `geclaimd_op` komt van de klok hier en wordt
+   * daar met de databaseklok vergeleken; op tien minuten maakt dat niets uit.
+   *
+   * Zonder mailkanaal versturen we niets. Dan blijft de mail op `wacht` staan,
+   * zodat hij weggaat zodra de sleutel er is.
+   */
+  const wijVersturen = isMailConfigured();
+
   const { data, error } = await sb
     .from('uitgaande_mail')
     .insert({
@@ -88,8 +110,10 @@ export async function zetInWachtrij(mail: WachtrijMail): Promise<{ vastgelegd: b
       // Nu vastleggen en niet bij elke poging opnieuw afleiden: een herpoging
       // van morgen hoort dezelfde afzender te hebben als de eerste poging.
       afzender: afzenderVoor(mail.soort),
+      status: wijVersturen ? 'bezig' : 'wacht',
+      geclaimd_op: wijVersturen ? new Date().toISOString() : null,
     })
-    .select('id')
+    .select('id, volgende_poging_op')
     .single();
 
   if (error) {
@@ -101,9 +125,40 @@ export async function zetInWachtrij(mail: WachtrijMail): Promise<{ vastgelegd: b
 
   const verzonden = await probeerEen(
     sb, data.id, mail.ontvanger, mail.onderwerp, mail.html, mail.replyTo, 0,
-    mail.kopregels, afzenderVoor(mail.soort),
+    data.volgende_poging_op, mail.kopregels, afzenderVoor(mail.soort),
   );
   return { vastgelegd: true, verzonden };
+}
+
+/**
+ * De sleutel waaraan Resend een herhaling herkent: de rij, plus het tijdstip
+ * waarop deze poging gepland stond. Zelfde tijdstip, zelfde sleutel.
+ *
+ * WETEN WE NIET HOE EEN POGING AFLIEP, dan houdt de rij zijn tijdstip. Dat is zo
+ * als de rij niet bijgewerkt kon worden, als de functie omviel, en als er geen
+ * antwoord van Resend kwam. Had Resend de mail al, dan geeft het bij de herhaling
+ * de id van de eerste mail terug en krijgt de klant hem één keer.
+ *
+ * WEIGERT RESEND HEM, dan krijgt de volgende poging een nieuw tijdstip. In het
+ * schema dat Resend publiceerde, blijft een antwoord 24 uur onder de sleutel
+ * bewaard, en een uitzondering voor weigeringen staat er niet bij. Met alleen de
+ * rij-id kreeg elke herpoging dan dezelfde weigering terug, en was een
+ * bestelbevestiging na één hapering alsnog weg.
+ * https://resend.com/blog/engineering-idempotency-keys (gelezen 28 december 2026)
+ *
+ * WAT OVERBLIJFT. Nam Resend de mail aan en kregen wij dat antwoord niet, dan gaat
+ * hij in twee gevallen alsnog dubbel weg:
+ * - Resend weigert ook nog de herhaling. De oude sleutel houden is erger: blijft
+ *   die weigering bewaard, dan gaat de mail nooit vanzelf weg.
+ * - De herhaling komt pas na 24 uur, omdat de cron zo lang stillag. Dan kent Resend
+ *   de sleutel niet meer.
+ *
+ * Zet je een rij met de hand terug, zet `volgende_poging_op` dan op NOW(). Een
+ * verzonden mail die zijn oude tijdstip houdt, ziet Resend 24 uur lang als
+ * herhaling: de rij komt op `verzonden` en er gaat niets de deur uit.
+ */
+function verzendSleutel(id: string, gepland: string): string {
+  return `uitgaande-mail/${id}/${Date.parse(gepland)}`;
 }
 
 /** Eén mail versturen en het resultaat wegschrijven. */
@@ -115,6 +170,7 @@ async function probeerEen(
   html: string,
   replyTo: string | null | undefined,
   pogingenTotNu: number,
+  gepland: string,
   kopregels?: Record<string, string> | null,
   afzender?: string | null,
 ): Promise<boolean> {
@@ -124,23 +180,18 @@ async function probeerEen(
     return false;
   }
 
-  let fout: string | null = null;
-  let gelukt = false;
-  let providerId: string | undefined;
+  let uitslag: VerzendUitslag;
   try {
-    const uitslag = await verstuurDirect(
+    uitslag = await verstuurDirect(
       ontvanger, onderwerp, html, replyTo ?? undefined, kopregels ?? undefined,
-      afzender ?? undefined,
+      afzender ?? undefined, verzendSleutel(id, gepland),
     );
-    gelukt = uitslag.ok;
-    providerId = uitslag.id;
-    if (!gelukt) fout = uitslag.fout || 'Resend gaf geen bevestiging';
   } catch (err) {
-    fout = err instanceof Error ? err.message : String(err);
+    uitslag = { ok: false, onzeker: true, fout: err instanceof Error ? err.message : String(err) };
   }
 
-  if (gelukt) {
-    await sb
+  if (uitslag.ok) {
+    const { error: rijFout } = await sb
       .from('uitgaande_mail')
       .update({
         status: 'verzonden',
@@ -152,29 +203,38 @@ async function probeerEen(
         // waarmee de webhook straks de tweede invult. Ze hier allebei op
         // "goed" zetten is precies de fout die zes dagen zoeken kostte bij
         // VH-2026-00001.
-        provider_id: providerId ?? null,
+        provider_id: uitslag.id ?? null,
         aflevering: 'verstuurd',
       })
       .eq('id', id);
+    // De mail is weg en de rij weet het niet. Dat herstelt zichzelf via
+    // `verzendSleutel`, maar het hoort wel een spoor na te laten.
+    if (rijFout) console.error('[outbox] Mail verstuurd, rij bijwerken mislukte:', id, rijFout.message);
     return true;
   }
 
   const pogingen = pogingenTotNu + 1;
   const opgegeven = pogingen >= MAX_POGINGEN;
   const wachtMin = BACKOFF_MINUTEN[Math.min(pogingen, BACKOFF_MINUTEN.length - 1)];
+  const over = (minuten: number) => new Date(Date.now() + minuten * 60_000).toISOString();
 
-  await sb
+  // Volgende poging op basis van de klok hier; de selectie vergelijkt met de
+  // databaseklok, dus we zetten hem ruim genoeg. Moet de rij zijn tijdstip
+  // houden (zie `verzendSleutel`), dan laten we de claim aflopen als het zover is.
+  const uitstel = uitslag.onzeker
+    ? { status: 'bezig', geclaimd_op: over(wachtMin - CLAIM_MINUTEN) }
+    : { status: 'wacht', geclaimd_op: null, volgende_poging_op: over(wachtMin) };
+
+  const { error: rijFout } = await sb
     .from('uitgaande_mail')
     .update({
-      status: opgegeven ? 'opgegeven' : 'wacht',
+      ...uitstel,
+      ...(opgegeven ? { status: 'opgegeven', geclaimd_op: null } : {}),
       pogingen,
-      laatste_fout: (fout || 'onbekend').slice(0, 500),
-      geclaimd_op: null,
-      // Volgende poging op basis van de klok hier; de selectie vergelijkt met
-      // de databaseklok, dus we zetten hem ruim genoeg.
-      volgende_poging_op: new Date(Date.now() + wachtMin * 60_000).toISOString(),
+      laatste_fout: (uitslag.fout || 'Resend gaf geen bevestiging').slice(0, 500),
     })
     .eq('id', id);
+  if (rijFout) console.error('[outbox] Mislukte poging niet vastgelegd:', id, rijFout.message);
 
   if (opgegeven) {
     console.error('[outbox] Mail definitief opgegeven na', pogingen, 'pogingen:', ontvanger, onderwerp);
@@ -228,7 +288,7 @@ export async function verwerkWachtrij(): Promise<OutboxUitslag> {
     }
     const ok = await probeerEen(
       sb, rij.id, rij.ontvanger, rij.onderwerp, rij.html, rij.reply_to, rij.pogingen,
-      rij.kopregels, rij.afzender,
+      rij.volgende_poging_op, rij.kopregels, rij.afzender,
     );
     ok ? verzonden++ : mislukt++;
   }
@@ -246,7 +306,10 @@ export async function verwerkWachtrij(): Promise<OutboxUitslag> {
  * staat dat er nu bij en toont het beheerscherm dat er niets gemeten is.
  */
 export interface Achterstand {
-  /** Wachtend vóór deze run; achteraf meten wist het bewijs van een uitval uit. */
+  /**
+   * Wachtend vóór deze run; achteraf meten wist het bewijs van een uitval uit.
+   * Mail die tien minuten geleden weg had moeten zijn telt mee, ook geclaimd.
+   */
   wachtendVooraf: number;
   oudsteSecondenVooraf: number;
   opgegeven: number;

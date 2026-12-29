@@ -280,6 +280,12 @@ export interface VerzendUitslag {
    */
   id?: string;
   fout?: string;
+  /**
+   * Resend zelf heeft niet geantwoord, dus we weten niet of de mail is
+   * aangenomen. `verstuurDirect` gooit in dat geval een fout, of zet dit veld
+   * als een tussenserver antwoordde.
+   */
+  onzeker?: boolean;
 }
 
 export async function verstuurDirect(
@@ -295,12 +301,21 @@ export async function verstuurDirect(
    * van vóór de splitsing. De outbox vult hem met `afzenderVoor(soort)`.
    */
   van?: string,
+  /**
+   * Waaraan Resend een herhaling herkent. Komt dezelfde sleutel binnen 24 uur
+   * nog eens langs met dezelfde inhoud, dan geeft Resend de id van de eerste
+   * mail terug en verstuurt niets. Bij een andere inhoud antwoordt Resend 409.
+   * De outbox vult hem, zie `verzendSleutel` in lib/outbox.ts.
+   * https://resend.com/docs/dashboard/emails/idempotency-keys
+   */
+  sleutel?: string,
 ): Promise<VerzendUitslag> {
   const res = await fetch('https://api.resend.com/emails', {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${RESEND_API_KEY}`,
       'Content-Type': 'application/json',
+      ...(sleutel ? { 'Idempotency-Key': sleutel } : {}),
     },
     body: JSON.stringify({
       from: van || MAIL_FROM,
@@ -314,7 +329,10 @@ export async function verstuurDirect(
   if (!res.ok) {
     const tekst = await res.text().catch(() => '');
     console.error('[mail] Resend gaf status', res.status, tekst);
-    return { ok: false, fout: `Resend ${res.status}: ${tekst}`.slice(0, 500) };
+    // Een weigering van Resend is JSON met een `name`. Een 5xx zonder die naam
+    // komt van een tussenserver, en die weet niet of Resend de mail al had.
+    const onzeker = res.status >= 500 && !/"name"\s*:/.test(tekst);
+    return { ok: false, onzeker, fout: `Resend ${res.status}: ${tekst}`.slice(0, 500) };
   }
   // Het antwoord ontleden mag nooit de verzending ongedaan maken. De mail is
   // op dit punt aangenomen; kunnen we de id niet lezen, dan verliezen we

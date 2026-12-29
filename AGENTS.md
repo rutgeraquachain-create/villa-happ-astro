@@ -26,7 +26,7 @@ Werk op een branch, nooit rechtstreeks op `main`.
 npm run dev      # astro dev, poort 4321
 npm run build    # astro build
 npx astro check  # moet 0 errors en 0 warnings geven
-npm test         # vitest, 758 tests
+npm test         # vitest, 844 tests
 ```
 
 `npm run beheer:hash -- 'wachtwoord'` genereert de hash voor `/beheer`.
