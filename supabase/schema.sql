@@ -421,7 +421,8 @@ CREATE TRIGGER trg_drops_updated BEFORE UPDATE ON drops
 
 -- ============================================================
 -- ORDERBEHEER: tijdlijn, mail-outbox, rate limit
--- (identiek aan migrations/20260801_orderbeheer.sql)
+-- (uit migrations/20260801_orderbeheer.sql; claim_outbox_batch en
+-- outbox_achterstand volgen 20261228_wachtrij_claim.sql)
 -- ============================================================
 
 -- ------------------------------------------------------------
@@ -534,11 +535,15 @@ $$;
 
 -- Claimt een batch wachtende mail atomair. SKIP LOCKED zorgt dat twee
 -- gelijktijdige runs nooit dezelfde rij pakken en dus nooit dubbel mailen.
+-- De vraag staat in ARRAY(...) omdat PostgreSQL hem dan maar één keer stelt; met
+-- `id IN (SELECT ... LIMIT ...)` hield de grens niet altijd.
 CREATE OR REPLACE FUNCTION claim_outbox_batch(p_limiet INT DEFAULT 20)
 RETURNS SETOF public.uitgaande_mail
 LANGUAGE plpgsql SET search_path = '' AS $$
 BEGIN
-  -- Verweesde claims van een afgekapte run teruggeven aan de wachtrij.
+  -- Verlopen claims teruggeven aan de wachtrij: van een afgekapte run, of van een
+  -- poging waarvan de afloop onbekend bleef. Het geplande tijdstip blijft staan,
+  -- want daaraan herkent Resend de herhaling.
   UPDATE public.uitgaande_mail
      SET status = 'wacht'
    WHERE status = 'bezig'
@@ -547,28 +552,35 @@ BEGIN
   RETURN QUERY
   UPDATE public.uitgaande_mail
      SET status = 'bezig', geclaimd_op = NOW()
-   WHERE id IN (
+   WHERE id = ANY (ARRAY(
      SELECT id FROM public.uitgaande_mail
       WHERE status = 'wacht' AND volgende_poging_op <= NOW()
       ORDER BY volgende_poging_op
       LIMIT p_limiet
       FOR UPDATE SKIP LOCKED
-   )
+   ))
   RETURNING *;
 END;
 $$;
 
 -- Hoe ver loopt de wachtrij achter? Meet vóór het verwerken, anders wist een
 -- run zijn eigen bewijs uit en meldt een uren durende uitval keurig nul.
+-- Een mail die tien minuten geleden weg had moeten zijn, telt als wachtend, ook
+-- als er een claim op ligt: de verzender viel om, of Resend geeft geen antwoord.
 CREATE OR REPLACE FUNCTION outbox_achterstand()
 RETURNS TABLE (wachtend INT, oudste_seconden INT, opgegeven INT)
 LANGUAGE sql SET search_path = '' AS $$
   SELECT
-    COUNT(*) FILTER (WHERE status = 'wacht')::INT,
-    COALESCE(MAX(EXTRACT(EPOCH FROM NOW() - volgende_poging_op))
-             FILTER (WHERE status = 'wacht'), 0)::INT,
-    COUNT(*) FILTER (WHERE status = 'opgegeven')::INT
-  FROM public.uitgaande_mail;
+    COUNT(*) FILTER (WHERE m.wacht)::INT,
+    COALESCE(MAX(EXTRACT(EPOCH FROM NOW() - m.volgende_poging_op))
+             FILTER (WHERE m.wacht), 0)::INT,
+    COUNT(*) FILTER (WHERE m.status = 'opgegeven')::INT
+  FROM (
+    SELECT status, volgende_poging_op,
+           status = 'wacht'
+           OR (status = 'bezig' AND volgende_poging_op < NOW() - INTERVAL '10 minutes') AS wacht
+      FROM public.uitgaande_mail
+  ) m;
 $$;
 
 REVOKE ALL ON FUNCTION rate_limit_hit(TEXT, TEXT, INT) FROM PUBLIC, anon;

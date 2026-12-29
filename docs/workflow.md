@@ -376,12 +376,35 @@ Wat je na de eerste echte bestelling controleert:
 - Zet hem op bezorgd en controleer de tijdlijn opnieuw
 
 Mail loopt via een outbox: elke mail wordt eerst vastgelegd in
-`uitgaande_mail` en pas daarna verstuurd. Blijft er iets op `wacht` staan, dan
-gaat het alsnog de deur uit bij de volgende cron of via "Nu verwerken" in
-`/beheer`. Het project draait op Vercel Pro en de cron staat sinds 9 september
-2026 op elk kwartier (`*/15 * * * *`). Daarvoor was het één keer per dag om
-08:00, het maximum op Hobby, en dat is te traag voor een actie van drie dagen:
-een mail die bij het wegschrijven niet weg kon lag dan tot 24 uur stil.
+`uitgaande_mail` en pas daarna verstuurd. Hij staat dan op `bezig`, zodat een
+cron die op dat moment loopt hem niet ook pakt. Blijft er iets op `wacht` staan,
+dan gaat het alsnog de deur uit bij de volgende cron of via "Nu verwerken" in
+`/beheer`.
+
+Valt de functie om of antwoordt Resend niet, dan weten we niet of de mail weg is.
+Hij blijft dan op `bezig` tot de volgende poging, en telt na tien minuten in
+`/beheer` als wachtend. Had Resend hem al, dan herkent het bij die poging de sleutel
+en krijgt de klant hem één keer. Zo'n mail hoef je dus niet terug te zetten. Resend
+kent een sleutel 24 uur. Ligt de cron langer stil, dan kan zo'n mail dubbel weggaan.
+
+Een opgegeven of verzonden mail kun je met de hand nog een keer laten gaan. Kijk bij
+een opgegeven mail eerst in Resend of hij toch weg is. Aan `laatste_fout` zie je dat
+niet, want daar staat alleen de laatste poging.
+
+```sql
+update uitgaande_mail
+   set status = 'wacht', pogingen = 0, volgende_poging_op = now()
+ where id = '...' and status in ('opgegeven', 'verzonden');
+```
+
+Laat `volgende_poging_op` niet weg, want dat tijdstip zit in de sleutel. Houdt een
+verzonden mail zijn oude tijdstip, dan ziet Resend hem 24 uur lang als herhaling:
+de rij komt weer op `verzonden` en er gaat niets de deur uit.
+
+Het project draait op Vercel Pro en de cron staat sinds 9 september 2026 op elk
+kwartier (`*/15 * * * *`). Daarvoor was het één keer per dag om 08:00, het
+maximum op Hobby, en dat is te traag voor een actie van drie dagen: een mail die
+bij het wegschrijven niet weg kon lag dan tot 24 uur stil.
 
 **De cron draait pas sinds 11 september 2026 echt.** Tot die dag stond
 `CRON_SECRET` niet in de productieomgeving, en dan weigert de route elke

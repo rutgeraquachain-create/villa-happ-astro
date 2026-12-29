@@ -17,7 +17,7 @@
  * Hobby. Het project draait sinds die maand op Pro, en de herinneringsactie
  * loopt maar drie dagen: een mail die bij het wegschrijven niet weg kon lag
  * met de oude stand tot 24 uur stil, oftewel een derde van de looptijd. Nu
- * hooguit een kwartier, maar pas sinds 11 september 2026: tot die dag stond
+ * hooguit 25 minuten, maar pas sinds 11 september 2026: tot die dag stond
  * `CRON_SECRET` niet in productie en gaf elke run 503 (161 in zeven dagen).
  * Zie docs/workflow.md. (Deze toelichting stond eerst in vercel.json zelf;
  * JSON kent geen commentaar en Vercel weigert onbekende sleutels, waardoor
